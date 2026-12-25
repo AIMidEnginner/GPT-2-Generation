@@ -1,0 +1,150 @@
+local Data = script.Parent:WaitForChild("Data")
+local Config = require(Data:WaitForChild("Config"))
+local Params = require(Data:WaitForChild("Params"))
+
+local Validate = {}
+
+function Validate.Val()
+	local Errors = {}
+	local Warnings = {}
+
+	local function Check(Condition, Message)
+		if not Condition then
+			Errors[#Errors + 1] = Message
+		end
+	end
+
+	local function Warn(Condition, Message)
+		if not Condition then
+			Warnings[#Warnings + 1] = Message
+		end
+	end
+
+	------------------------------------------------------------
+	-- CONFIG
+	------------------------------------------------------------
+
+	Check(typeof(Config.Dimension) == "number" and Config.Dimension > 0, "Invalid Dimension")
+	Check(typeof(Config.Temperature) == "number" and Config.Temperature > 0, "Invalid Temperature")
+
+	Check(typeof(Config.Model) == "table", "Missing Model config")
+
+	if typeof(Config.Model) == "table" then
+		Check(Config.Model.Layers > 0, "Invalid Layers")
+		Check(Config.Model.Heads > 0, "Invalid Heads")
+		Check(Config.Dimension % Config.Model.Heads == 0, "Dimension must be divisible by Heads")
+		Check(Config.Model.ContextSize >= 2, "ContextSize must be at least 2")
+		Check(Config.Model.FFNSize > 0, "Invalid FFNSize")
+	end
+
+	------------------------------------------------------------
+	-- TRAINING
+	------------------------------------------------------------
+
+	Check(typeof(Config.Training) == "table", "Missing Training config")
+
+	if typeof(Config.Training) == "table" then
+		Check(Config.Training.Epochs > 0, "Invalid Epochs")
+		Check(Config.Training.LearningRate > 0, "Invalid LearningRate")
+		Check(Config.Training.YieldInterval >= 0, "Invalid YieldInterval")
+
+		Check(
+			Config.Training.Mode == "SingleStage"
+				or Config.Training.Mode == "MultiStage",
+			"Unknown Training Mode"
+		)
+	end
+
+	------------------------------------------------------------
+	-- OPTIMIZER
+	------------------------------------------------------------
+
+	local Opt = Config.Optimizer
+
+	Check(typeof(Opt) == "table", "Missing Optimizer config")
+
+	if typeof(Opt) == "table" then
+		Check(Opt.Beta1 >= 0 and Opt.Beta1 < 1, "Invalid Beta1")
+		Check(Opt.Beta2 >= 0 and Opt.Beta2 < 1, "Invalid Beta2")
+		Check(Opt.Epsilon > 0, "Invalid Epsilon")
+		Check(Opt.WeightDecay >= 0, "Invalid WeightDecay")
+	end
+
+	------------------------------------------------------------
+	-- DROPOUT
+	------------------------------------------------------------
+
+	local Dropout = Config.Dropout
+
+	Check(typeof(Dropout) == "table", "Missing Dropout config")
+
+	if typeof(Dropout) == "table" then
+		Check(Dropout.Rate >= 0 and Dropout.Rate < 1, "Invalid Dropout Rate")
+	end
+
+	------------------------------------------------------------
+	-- TOKENIZER
+	------------------------------------------------------------
+
+	Check(typeof(Config.Tokenizer) == "table", "Missing Tokenizer config")
+
+	if typeof(Config.Tokenizer) == "table" then
+		local Mode = Config.Tokenizer.Mode
+
+		Check(
+			Mode == "Character"
+				or Mode == "Word"
+				or Mode == "Subword",
+			"Invalid Tokenizer Mode"
+		)
+	end
+
+	------------------------------------------------------------
+	-- PARAMS
+	------------------------------------------------------------
+
+	Check(typeof(Params) == "table", "Params unavailable")
+	Check(typeof(Params.Vocab) == "table", "Vocabulary unavailable")
+	Check(typeof(Params.IDToToken) == "table", "IDToToken unavailable")
+	Check(typeof(Params.VocabSize) == "number" and Params.VocabSize > 0, "Invalid VocabSize")
+
+	if typeof(Params.Vocab) == "table" then
+		for _, Token in ipairs({
+			"<PAD>",
+			"<UNK>",
+			"<BOS>",
+			"<EOS>",
+			"<SEP>",
+			"<user>",
+			"<think>",
+			"<answer>",
+			}) do
+			Check(Params.Vocab[Token] ~= nil, "Missing token: " .. Token)
+		end
+	end
+
+	------------------------------------------------------------
+	-- RESULTS
+	------------------------------------------------------------
+
+	print("[GPT-2 VALIDATION]")
+
+	for _, Message in ipairs(Warnings) do
+		warn("[WARNING] " .. Message)
+	end
+
+	for _, Message in ipairs(Errors) do
+		warn("[ERROR] " .. Message)
+	end
+
+	if #Errors > 0 then
+		warn("[GPT-2] VALIDATION FAILED")
+		return false, Errors, Warnings
+	end
+
+	print("[GPT-2] VALIDATION PASSED")
+
+	return true, Errors, Warnings
+end
+
+return Validate
