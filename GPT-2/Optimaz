@@ -1,0 +1,315 @@
+local Data = script.Parent.Parent:WaitForChild("Data")
+local Config = require(Data:WaitForChild("Config"))
+
+local Optimaze = {}
+
+----------------------------------------------------------------
+-- CONFIGURATION
+----------------------------------------------------------------
+
+local OptimizerConfig = Config.Optimizer or {}
+
+local Beta1 = OptimizerConfig.Beta1 or 0.9
+local Beta2 = OptimizerConfig.Beta2 or 0.999
+local Epsilon = OptimizerConfig.Epsilon or 1e-8
+local WeightDecay = OptimizerConfig.WeightDecay or 0.01
+
+----------------------------------------------------------------
+-- STATE
+----------------------------------------------------------------
+
+local State = {}
+local StepCount = 0
+
+----------------------------------------------------------------
+-- HELPERS
+----------------------------------------------------------------
+
+local function GetOrCreate(Parent, Key)
+	if not Parent[Key] then
+		Parent[Key] = {}
+	end
+
+	return Parent[Key]
+end
+
+----------------------------------------------------------------
+-- ADAMW UPDATE
+----------------------------------------------------------------
+
+local function UpdateTensor(
+	Parameter,
+	Gradient,
+	Moments,
+	LearningRate,
+	Correction1,
+	Correction2,
+	UseWeightDecay
+)
+	if typeof(Parameter) ~= "table"
+		or typeof(Gradient) ~= "table"
+	then
+		return
+	end
+
+	for Key, GradValue in pairs(Gradient) do
+		local ParamValue = Parameter[Key]
+
+		if typeof(ParamValue) == "number"
+			and typeof(GradValue) == "number"
+		then
+			local Moment = Moments[Key]
+
+			if not Moment then
+				Moment = {
+					M = 0,
+					V = 0,
+				}
+
+				Moments[Key] = Moment
+			end
+
+			------------------------------------------------
+			-- FIRST MOMENT
+			------------------------------------------------
+
+			Moment.M =
+				Beta1 * Moment.M
+				+ (1 - Beta1) * GradValue
+
+			------------------------------------------------
+			-- SECOND MOMENT
+			------------------------------------------------
+
+			Moment.V =
+				Beta2 * Moment.V
+				+ (1 - Beta2) * GradValue * GradValue
+
+			------------------------------------------------
+			-- BIAS CORRECTION
+			------------------------------------------------
+
+			local MHat =
+				Moment.M / Correction1
+
+			local VHat =
+				Moment.V / Correction2
+
+			------------------------------------------------
+			-- ADAM UPDATE
+			------------------------------------------------
+
+			local AdamUpdate =
+				MHat / (math.sqrt(VHat) + Epsilon)
+
+			local Updated =
+				ParamValue - LearningRate * AdamUpdate
+
+			------------------------------------------------
+			-- DECOUPLED WEIGHT DECAY
+			------------------------------------------------
+
+			if UseWeightDecay then
+				Updated -=
+					LearningRate
+					* WeightDecay
+					* ParamValue
+			end
+
+			Parameter[Key] = Updated
+
+		elseif typeof(ParamValue) == "table"
+			and typeof(GradValue) == "table"
+		then
+			local ChildMoments =
+				GetOrCreate(Moments, Key)
+
+			UpdateTensor(
+				ParamValue,
+				GradValue,
+				ChildMoments,
+				LearningRate,
+				Correction1,
+				Correction2,
+				UseWeightDecay
+			)
+		end
+	end
+end
+
+----------------------------------------------------------------
+-- PARAMETER UPDATE
+----------------------------------------------------------------
+
+local LayerParameters = {
+	{"Wq", "dWq", true},
+	{"Wk", "dWk", true},
+	{"Wv", "dWv", true},
+	{"Wo", "dWo", true},
+
+	{"Bq", "dBq", false},
+	{"Bk", "dBk", false},
+	{"Bv", "dBv", false},
+	{"Bo", "dBo", false},
+
+	{"LN1_Gamma", "dLN1_Gamma", false},
+	{"LN1_Beta", "dLN1_Beta", false},
+
+	{"W1", "dW1", true},
+	{"B1", "dB1", false},
+
+	{"W2", "dW2", true},
+	{"B2", "dB2", false},
+
+	{"LN2_Gamma", "dLN2_Gamma", false},
+	{"LN2_Beta", "dLN2_Beta", false},
+}
+
+----------------------------------------------------------------
+-- STEP
+----------------------------------------------------------------
+
+function Optimaze.Step(Params, ActiveEmbeddingIDs)
+
+	StepCount += 1
+
+	local LearningRate =
+		Config.Training.LearningRate
+
+	local Correction1 =
+		1 - Beta1 ^ StepCount
+
+	local Correction2 =
+		1 - Beta2 ^ StepCount
+
+	------------------------------------------------------------
+	-- TRANSFORMER
+	------------------------------------------------------------
+
+	local LayerStates =
+		GetOrCreate(State, "Layers")
+
+	for LayerIndex, Layer in ipairs(Params.Layers) do
+		local Gradients =
+			Params.Gradients[LayerIndex]
+
+		local Moments =
+			GetOrCreate(LayerStates, LayerIndex)
+
+		for _, Spec in ipairs(LayerParameters) do
+			local ParameterName = Spec[1]
+			local GradientName = Spec[2]
+			local UseDecay = Spec[3]
+
+			local Parameter =
+				Layer[ParameterName]
+
+			local Gradient =
+				Gradients[GradientName]
+
+			if Parameter and Gradient then
+				local ParameterMoments =
+					GetOrCreate(Moments, ParameterName)
+
+				UpdateTensor(
+					Parameter,
+					Gradient,
+					ParameterMoments,
+					LearningRate,
+					Correction1,
+					Correction2,
+					UseDecay
+				)
+			end
+		end
+
+		task.wait()
+	end
+
+	------------------------------------------------------------
+	-- OUTPUT HEAD
+	------------------------------------------------------------
+
+	local Output = Params.Output
+	local OutputGradients = Params.Output
+
+	local OutputStates =
+		GetOrCreate(State, "Output")
+
+	if Output and OutputGradients then
+
+		UpdateTensor(
+			Output.W,
+			OutputGradients.dW,
+			GetOrCreate(OutputStates, "W"),
+			LearningRate,
+			Correction1,
+			Correction2,
+			true
+		)
+
+		UpdateTensor(
+			Output.B,
+			OutputGradients.dB,
+			GetOrCreate(OutputStates, "B"),
+			LearningRate,
+			Correction1,
+			Correction2,
+			false
+		)
+	end
+
+	------------------------------------------------------------
+	-- EMBEDDINGS
+	------------------------------------------------------------
+
+	local EmbeddingStates =
+		GetOrCreate(State, "Embedding")
+
+	local EmbeddingGradients =
+		Params.Gradients.Embedding
+
+	for _, ID in ipairs(ActiveEmbeddingIDs) do
+		local Parameter =
+			Params.Embedding[ID]
+
+		local Gradient =
+			EmbeddingGradients[ID]
+
+		if Parameter and Gradient then
+			local Moments =
+				GetOrCreate(EmbeddingStates, ID)
+
+			UpdateTensor(
+				Parameter,
+				Gradient,
+				Moments,
+				LearningRate,
+				Correction1,
+				Correction2,
+				true
+			)
+		end
+	end
+
+	return StepCount
+end
+
+----------------------------------------------------------------
+-- RESET
+----------------------------------------------------------------
+
+function Optimaze.Reset()
+	table.clear(State)
+	StepCount = 0
+end
+
+----------------------------------------------------------------
+-- INFO
+----------------------------------------------------------------
+
+function Optimaze.GetStep()
+	return StepCount
+end
+
+return Optimaze
