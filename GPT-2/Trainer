@@ -1,0 +1,835 @@
+local Data = script.Parent:WaitForChild("Data")
+local Config = require(Data:WaitForChild("Config"))
+local Params = require(Data:WaitForChild("Params"))
+
+local Validate = require(script.Parent.Validate)
+
+local Tokenizer = require(script.Parent:WaitForChild("Tokenizer"))
+local TransformerBlock = require(script.Parent:WaitForChild("TransformerBlock"))
+local Optimaze = require(
+	script:WaitForChild("Optimaz")
+)
+
+local Trainer = {}
+
+local RNG = Random.new(1234)
+
+local D = Config.Dimension
+local Layers = Config.Model.Layers
+local ContextSize = Config.Model.ContextSize
+
+local YieldInterval =
+	Config.Training.YieldInterval
+	or 0.01
+
+local LastYield = os.clock()
+
+----------------------------------------------------------------
+-- YIELD
+----------------------------------------------------------------
+
+local function Yield()
+	if os.clock() - LastYield >= YieldInterval then
+		task.wait()
+		LastYield = os.clock()
+	end
+end
+
+----------------------------------------------------------------
+-- DIAGNOSTYKA ODRZUCEŃ
+----------------------------------------------------------------
+
+local Skips = {
+	NotString = 0,
+	TooShort = 0,
+	TooLong = 0,
+	NoTokens = 0,
+}
+
+local MaxWarningsPerEpoch = 3
+local WarningsThisEpoch = 0
+
+local function ResetSkips()
+	Skips.NotString = 0
+	Skips.TooShort = 0
+	Skips.TooLong = 0
+	Skips.NoTokens = 0
+	WarningsThisEpoch = 0
+end
+
+local function SkipsToString()
+	return string.format(
+		"NotString=%d | TooShort=%d | TooLong=%d | NoTokens=%d",
+		Skips.NotString,
+		Skips.TooShort,
+		Skips.TooLong,
+		Skips.NoTokens
+	)
+end
+
+----------------------------------------------------------------
+-- HELPERS
+----------------------------------------------------------------
+
+local function Shuffle(Array)
+	for i = #Array, 2, -1 do
+		local j = RNG:NextInteger(1, i)
+		Array[i], Array[j] = Array[j], Array[i]
+	end
+end
+
+local function ZeroVector(Vector)
+	for i = 1, #Vector do
+		Vector[i] = 0
+	end
+end
+
+local function ZeroMatrix(Matrix)
+	for i = 1, #Matrix do
+		local Row = Matrix[i]
+
+		for j = 1, #Row do
+			Row[j] = 0
+		end
+
+		Yield()
+	end
+end
+
+----------------------------------------------------------------
+-- OUTPUT HEAD
+----------------------------------------------------------------
+
+local function EnsureOutputHead()
+	if not Params.Output then
+		Params.Output = {
+			W = {},
+			B = {},
+			dW = {},
+			dB = {},
+		}
+	end
+
+	for d = 1, D do
+		Params.Output.W[d] =
+			Params.Output.W[d] or {}
+
+		Params.Output.dW[d] =
+			Params.Output.dW[d] or {}
+
+		for ID = 0, Params.VocabSize - 1 do
+			local Index = ID + 1
+
+			if Params.Output.W[d][Index] == nil then
+				Params.Output.W[d][Index] =
+					RNG:NextNumber(-0.1, 0.1)
+			end
+
+			if Params.Output.dW[d][Index] == nil then
+				Params.Output.dW[d][Index] = 0
+			end
+		end
+
+		Yield()
+	end
+
+	for ID = 0, Params.VocabSize - 1 do
+		local Index = ID + 1
+
+		if Params.Output.B[Index] == nil then
+			Params.Output.B[Index] = 0
+		end
+
+		if Params.Output.dB[Index] == nil then
+			Params.Output.dB[Index] = 0
+		end
+	end
+end
+
+----------------------------------------------------------------
+-- EMBEDDING GRADIENT
+----------------------------------------------------------------
+
+local ActiveEmbeddingIDs = {}
+local ActiveEmbeddingMap = {}
+
+local function EnsureEmbeddingGradient(ID)
+	Params.Gradients.Embedding =
+		Params.Gradients.Embedding or {}
+
+	if not Params.Gradients.Embedding[ID] then
+		Params.Gradients.Embedding[ID] =
+			table.create(D, 0)
+
+		for d = 1, D do
+			Params.Gradients.Embedding[ID][d] = 0
+		end
+	end
+
+	return Params.Gradients.Embedding[ID]
+end
+
+----------------------------------------------------------------
+-- GRADIENTS
+----------------------------------------------------------------
+
+local function ClearGradients()
+	for LayerIndex = 1, Layers do
+		local Grad =
+			Params.Gradients[LayerIndex]
+
+		ZeroMatrix(Grad.dWq)
+		ZeroMatrix(Grad.dWk)
+		ZeroMatrix(Grad.dWv)
+		ZeroMatrix(Grad.dWo)
+
+		ZeroVector(Grad.dBq)
+		ZeroVector(Grad.dBk)
+		ZeroVector(Grad.dBv)
+		ZeroVector(Grad.dBo)
+
+		ZeroVector(Grad.dLN1_Gamma)
+		ZeroVector(Grad.dLN1_Beta)
+
+		ZeroMatrix(Grad.dW1)
+		ZeroVector(Grad.dB1)
+
+		ZeroMatrix(Grad.dW2)
+		ZeroVector(Grad.dB2)
+
+		ZeroVector(Grad.dLN2_Gamma)
+		ZeroVector(Grad.dLN2_Beta)
+
+		Yield()
+	end
+
+	------------------------------------------------------------
+	-- OUTPUT
+	------------------------------------------------------------
+
+	ZeroMatrix(Params.Output.dW)
+	ZeroVector(Params.Output.dB)
+
+	------------------------------------------------------------
+	-- TYLKO EMBEDDINGI Z POPRZEDNIEGO PRZYKŁADU
+	------------------------------------------------------------
+
+	Params.Gradients.Embedding =
+		Params.Gradients.Embedding or {}
+
+	for i = 1, #ActiveEmbeddingIDs do
+		local ID = ActiveEmbeddingIDs[i]
+		local Gradient =
+			Params.Gradients.Embedding[ID]
+
+		if Gradient then
+			ZeroVector(Gradient)
+		end
+	end
+
+	table.clear(ActiveEmbeddingIDs)
+	table.clear(ActiveEmbeddingMap)
+end
+
+----------------------------------------------------------------
+-- OUTPUT
+----------------------------------------------------------------
+
+local function GetLogits(Vector)
+	local VocabSize = Params.VocabSize
+	local Output = Params.Output
+
+	local Logits =
+		table.create(VocabSize)
+
+	for ID = 0, VocabSize - 1 do
+		local Index = ID + 1
+		local Sum = Output.B[Index]
+
+		for d = 1, D do
+			Sum +=
+				Vector[d]
+				* Output.W[d][Index]
+		end
+
+		Logits[ID] = Sum
+	end
+
+	return Logits
+end
+
+local function Softmax(Logits)
+	local MaxValue = -math.huge
+
+	for ID = 0, Params.VocabSize - 1 do
+		local Value = Logits[ID]
+
+		if Value > MaxValue then
+			MaxValue = Value
+		end
+	end
+
+	local Probabilities =
+		table.create(Params.VocabSize)
+
+	local Sum = 0
+
+	for ID = 0, Params.VocabSize - 1 do
+		local Value =
+			math.exp(
+				Logits[ID] - MaxValue
+			)
+
+		Probabilities[ID] = Value
+		Sum += Value
+	end
+
+	if Sum < 1e-12 then
+		Sum = 1e-12
+	end
+
+	local InvSum = 1 / Sum
+
+	for ID = 0, Params.VocabSize - 1 do
+		Probabilities[ID] *= InvSum
+	end
+
+	return Probabilities
+end
+
+local function OutputBackward(
+	Hidden,
+	TargetID,
+	GradientScale
+)
+	local Logits =
+		GetLogits(Hidden)
+
+	local Probabilities =
+		Softmax(Logits)
+
+	local DHidden =
+		table.create(D, 0)
+
+	local Probability =
+		math.max(
+			Probabilities[TargetID],
+			1e-12
+		)
+
+	local Output = Params.Output
+
+	for ID = 0, Params.VocabSize - 1 do
+		local Index = ID + 1
+
+		local DLogit =
+			Probabilities[ID]
+
+		if ID == TargetID then
+			DLogit -= 1
+		end
+
+		DLogit *= GradientScale
+
+		Output.dB[Index] += DLogit
+
+		for d = 1, D do
+			Output.dW[d][Index] +=
+				Hidden[d] * DLogit
+
+			DHidden[d] +=
+				Output.W[d][Index]
+				* DLogit
+		end
+	end
+
+	return -math.log(Probability), DHidden
+end
+
+----------------------------------------------------------------
+-- FORWARD
+----------------------------------------------------------------
+
+local function Forward(InputIDs)
+	local Sequence =
+		Tokenizer.Encode(InputIDs)
+
+	for LayerIndex = 1, Layers do
+		Sequence =
+			TransformerBlock.Forward(
+				Sequence,
+				LayerIndex
+			)
+
+		Yield()
+	end
+
+	return Sequence
+end
+
+----------------------------------------------------------------
+-- EMBEDDING GRADIENT
+----------------------------------------------------------------
+
+local function AccumulateEmbeddingGradient(
+	InputIDs,
+	DHidden
+)
+	for i = 1, #InputIDs do
+		local ID = InputIDs[i]
+
+		local Gradient =
+			EnsureEmbeddingGradient(ID)
+
+		if not ActiveEmbeddingMap[ID] then
+			ActiveEmbeddingMap[ID] = true
+			ActiveEmbeddingIDs[
+			#ActiveEmbeddingIDs + 1
+			] = ID
+		end
+
+		local DHi = DHidden[i]
+
+		for d = 1, D do
+			Gradient[d] += DHi[d]
+		end
+	end
+end
+
+----------------------------------------------------------------
+-- UPDATE
+----------------------------------------------------------------
+
+local function UpdateParameters()
+	Optimaze.Step(
+		Params,
+		ActiveEmbeddingIDs
+	)
+end
+
+----------------------------------------------------------------
+-- TOKENIZER TRAINING
+----------------------------------------------------------------
+
+local function CollectTexts(
+	DataSet,
+	Result
+)
+	for _, Value in pairs(DataSet) do
+		if typeof(Value) == "string" then
+			Result[#Result + 1] = Value
+
+		elseif typeof(Value) == "table" then
+			CollectTexts(
+				Value,
+				Result
+			)
+		end
+
+		Yield()
+	end
+end
+
+function Trainer.TrainTokenizer(DataSet)
+	if typeof(DataSet) ~= "table" then
+		error(
+			"TrainTokenizer requires a table"
+		)
+	end
+
+	local Texts = {}
+
+	CollectTexts(
+		DataSet,
+		Texts
+	)
+
+	if #Texts == 0 then
+		error(
+			"TrainTokenizer received an empty dataset"
+		)
+	end
+
+	local Corpus =
+		table.concat(
+			Texts,
+			"\n"
+		)
+
+	Tokenizer.Train(Corpus)
+
+	EnsureOutputHead()
+
+	print(
+		"[ASTRA] Tokenizer trained | VocabSize:",
+		Params.VocabSize
+	)
+
+	task.wait()
+	LastYield = os.clock()
+end
+
+----------------------------------------------------------------
+-- EXAMPLE
+----------------------------------------------------------------
+
+local function TrainExample(Text)
+	if typeof(Text) ~= "string" then
+		Skips.NotString += 1
+
+		if WarningsThisEpoch < MaxWarningsPerEpoch then
+			WarningsThisEpoch += 1
+			warn(
+				"[ASTRA] Example skipped | element is not a string, it is: "
+					.. typeof(Text)
+			)
+		end
+
+		return nil
+	end
+
+	local BOS = Params.Vocab["<BOS>"]
+	local EOS = Params.Vocab["<EOS>"]
+
+	if BOS == nil or EOS == nil then
+		error(
+			"[ASTRA] Vocab is missing <BOS> or <EOS> token"
+		)
+	end
+
+	local Encoded =
+		Tokenizer.EncodeIDs(Text)
+
+	if typeof(Encoded) ~= "table" or #Encoded == 0 then
+		Skips.NoTokens += 1
+		return nil
+	end
+
+	-- KOPIA: nigdy nie modyfikujemy tablicy zwróconej przez Tokenizer
+	-- (może być cache'owana, wtedy BOS/EOS dopisywały się co epokę)
+	local InputIDs =
+		table.create(#Encoded + 2)
+
+	InputIDs[1] = BOS
+
+	for i = 1, #Encoded do
+		InputIDs[i + 1] = Encoded[i]
+	end
+
+	InputIDs[#InputIDs + 1] = EOS
+
+	if #InputIDs < 2 then
+		Skips.TooShort += 1
+		return nil
+	end
+
+	if #InputIDs > ContextSize then
+		Skips.TooLong += 1
+
+		if WarningsThisEpoch < MaxWarningsPerEpoch then
+			WarningsThisEpoch += 1
+			warn(string.format(
+				"[ASTRA] Example skipped | Tokens: %d | ContextSize: %d | Text: %s",
+				#InputIDs,
+				ContextSize,
+				string.sub(Text, 1, 100)
+				))
+		end
+
+		return nil
+	end
+
+	ClearGradients()
+
+	local Hidden =
+		Forward(InputIDs)
+
+	local TokenCount =
+		#InputIDs - 1
+
+	if TokenCount <= 0 then
+		Skips.TooShort += 1
+		return nil
+	end
+
+	local TotalLoss = 0
+
+	local DHidden =
+		table.create(#Hidden)
+
+	for i = 1, #Hidden do
+		DHidden[i] =
+			table.create(D, 0)
+	end
+
+	local GradientScale =
+		1 / TokenCount
+
+	for i = 1, TokenCount do
+		local TargetID =
+			InputIDs[i + 1]
+
+		local Loss, Gradient =
+			OutputBackward(
+				Hidden[i],
+				TargetID,
+				GradientScale
+			)
+
+		TotalLoss += Loss
+
+		local DHi = DHidden[i]
+
+		for d = 1, D do
+			DHi[d] = Gradient[d]
+		end
+
+		Yield()
+	end
+
+	for LayerIndex = Layers, 1, -1 do
+		DHidden =
+			TransformerBlock.Backward(
+				DHidden,
+				LayerIndex
+			)
+
+		Yield()
+	end
+
+	AccumulateEmbeddingGradient(
+		InputIDs,
+		DHidden
+	)
+
+	UpdateParameters()
+
+	return TotalLoss / TokenCount
+end
+
+----------------------------------------------------------------
+-- STAGE
+----------------------------------------------------------------
+
+----------------------------------------------------------------
+-- STAGE
+----------------------------------------------------------------
+
+local function TrainStage(Stage, DataSet, ReplayPool)
+	if not Stage.Enabled then return end
+
+	if typeof(DataSet) ~= "table" or #DataSet == 0 then
+		error("Invalid or empty dataset for stage " .. tostring(Stage.Name))
+	end
+
+	local Epochs = Stage.Epochs or Config.Training.Epochs
+	local ReplayRatio = math.clamp(Stage.ReplayRatio or 0, 0, 1)
+
+	local Early = Config.Training.EarlyStopping or {}
+	local EarlyEnabled = Early.Enabled == true
+
+	local MinEpochs = Early.MinEpochs or 5
+	local Patience = Early.Patience or 8
+	local MinImprovement = Early.MinImprovement or 0.001
+
+	local BestLoss = math.huge
+	local NoImprovement = 0
+
+	for Epoch = 1, Epochs do
+		ResetSkips()
+
+		--------------------------------------------------------
+		-- BUILD EPOCH DATA
+		--------------------------------------------------------
+
+		local WorkData = {}
+
+		for _, Text in ipairs(DataSet) do
+			WorkData[#WorkData + 1] = Text
+		end
+
+		local ReplayCount = math.floor(#DataSet * ReplayRatio + 0.5)
+
+		if ReplayPool and #ReplayPool > 0 then
+			for i = 1, ReplayCount do
+				local Index = RNG:NextInteger(1, #ReplayPool)
+				WorkData[#WorkData + 1] = ReplayPool[Index]
+			end
+		end
+
+		if Config.Training.ShuffleData then
+			Shuffle(WorkData)
+		end
+
+		--------------------------------------------------------
+		-- TRAIN
+		--------------------------------------------------------
+
+		local TotalLoss = 0
+		local Examples = 0
+
+		for _, Text in ipairs(WorkData) do
+			local Loss = TrainExample(Text)
+
+			if Loss then
+				TotalLoss += Loss
+				Examples += 1
+			end
+
+			Yield()
+		end
+
+		local AverageLoss =
+			Examples > 0 and TotalLoss / Examples or nil
+
+		--------------------------------------------------------
+		-- LOGGING
+		--------------------------------------------------------
+
+		if AverageLoss then
+			print(string.format(
+				"[ASTRA] %s | Epoch %d/%d | Loss %.6f | Examples %d/%d | Replay %d",
+				Stage.Name,
+				Epoch,
+				Epochs,
+				AverageLoss,
+				Examples,
+				#WorkData,
+				ReplayCount
+				))
+		else
+			warn(string.format(
+				"[ASTRA] No valid examples | %s | Epoch %d | Skips: %s",
+				Stage.Name,
+				Epoch,
+				SkipsToString()
+				))
+		end
+
+		--------------------------------------------------------
+		-- EARLY STOPPING
+		--------------------------------------------------------
+
+		if EarlyEnabled and AverageLoss then
+			if BestLoss == math.huge then
+				BestLoss = AverageLoss
+			else
+				local Improvement =
+					(BestLoss - AverageLoss)
+					/ math.max(math.abs(BestLoss), 1e-8)
+
+				if Improvement > MinImprovement then
+					BestLoss = AverageLoss
+					NoImprovement = 0
+				elseif Epoch >= MinEpochs then
+					NoImprovement += 1
+				end
+			end
+
+			if Epoch >= MinEpochs and NoImprovement >= Patience then
+				print(string.format(
+					"[ASTRA] EARLY STOPPING | %s | Epoch %d | Best Loss %.6f",
+					Stage.Name,
+					Epoch,
+					BestLoss
+					))
+
+				break
+			end
+		end
+
+		task.wait()
+		LastYield = os.clock()
+	end
+end
+
+----------------------------------------------------------------
+-- MAIN
+----------------------------------------------------------------
+
+function Trainer.Train(DataSet)
+	if typeof(DataSet) ~= "table" then
+		error("Trainer.Train requires a table")
+	end
+
+	Params.Initialize(Config, false)
+	Optimaze.Reset()
+
+	print("[ASTRA] Training tokenizer...")
+	Trainer.TrainTokenizer(DataSet)
+
+	local Success, Errors, Warnings = Validate.Val()
+
+	if not Success then
+		warn("[ASTRA VALIDATION] - VALIDATION ERROR")
+
+		for i, v in ipairs(Errors) do
+			warn(i, v)
+		end
+
+		for i, v in ipairs(Warnings) do
+			warn(i, v)
+		end
+
+		error("[ASTRA] Validation failed")
+	end
+
+	Params.Gradients.Embedding =
+		Params.Gradients.Embedding or {}
+
+	if Config.Training.Mode == "SingleStage" then
+		TrainStage({
+			Name = "Training",
+			Enabled = true,
+			Epochs = Config.Training.Epochs,
+			ReplayRatio = 0,
+		}, DataSet)
+
+	elseif Config.Training.Mode == "MultiStage" then
+		local ReplayPool = {}
+
+		for _, Stage in ipairs(Config.Stages) do
+			if Stage.Enabled then
+				local StageData = DataSet[Stage.Name]
+
+				if typeof(StageData) ~= "table" or #StageData == 0 then
+					error("Missing or empty dataset for stage " .. tostring(Stage.Name))
+				end
+
+				print("[ASTRA] Starting stage:", Stage.Name)
+
+				TrainStage(Stage, StageData, ReplayPool)
+
+				------------------------------------------------
+				-- SAVE PREVIOUS STAGE DATA FOR REPLAY
+				------------------------------------------------
+
+				for _, Text in ipairs(StageData) do
+					ReplayPool[#ReplayPool + 1] = Text
+				end
+			end
+
+			Yield()
+		end
+	else
+		error("Unknown training mode: " .. tostring(Config.Training.Mode))
+	end
+
+	Params.ExportWeights()
+
+	print("[ASTRA] Training complete.")
+end
+
+----------------------------------------------------------------
+-- PUBLIC
+----------------------------------------------------------------
+
+function Trainer.TrainExample(Text)
+	return TrainExample(Text)
+end
+
+function Trainer.ClearGradients()
+	ClearGradients()
+end
+
+return Trainer
