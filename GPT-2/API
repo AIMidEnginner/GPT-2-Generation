@@ -1,1 +1,462 @@
+local Data = script.Parent:WaitForChild("Data")
 
+local Config = require(Data:WaitForChild("Config"))
+local Params = require(Data:WaitForChild("Params"))
+
+local Tokenizer = require(script.Parent:WaitForChild("Tokenizer"))
+local TransformerBlock = require(script.Parent:WaitForChild("TransformerBlock"))
+
+local ThinkingStatus = game:GetService("ReplicatedStorage"):WaitForChild("ThinkingStatus")
+
+local API = {}
+local RNG = Random.new()
+
+
+API.Cancelled = {}
+
+
+
+------------------------------------------------------------
+-- OUTPUT HEAD
+------------------------------------------------------------
+
+local function EnsureOutputHead()
+	local D = Config.Dimension
+	local VocabSize = Params.VocabSize
+
+	if not Params.Output then Params.Output = { W = {}, B = {}, dW = {}, dB = {} } end
+
+	for d = 1, D do
+		if not Params.Output.W[d] then Params.Output.W[d] = {} end
+		if not Params.Output.dW[d] then Params.Output.dW[d] = {} end
+
+		for ID = 0, VocabSize - 1 do
+			local Index = ID + 1
+
+			if Params.Output.W[d][Index] == nil then Params.Output.W[d][Index] = RNG:NextNumber(-0.1, 0.1) end
+			if Params.Output.dW[d][Index] == nil then Params.Output.dW[d][Index] = 0 end
+		end
+	end
+
+	for ID = 0, VocabSize - 1 do
+		local Index = ID + 1
+
+		if Params.Output.B[Index] == nil then Params.Output.B[Index] = 0 end
+		if Params.Output.dB[Index] == nil then Params.Output.dB[Index] = 0 end
+	end
+end
+
+------------------------------------------------------------
+-- LOGITS
+------------------------------------------------------------
+
+local function GetLogits(Vector)
+	local Logits = table.create(Params.VocabSize)
+
+	for ID = 0, Params.VocabSize - 1 do
+		local Index = ID + 1
+		local Sum = Params.Output.B[Index]
+
+		for d = 1, Config.Dimension do
+			Sum +=
+				Vector[d]
+				* Params.Output.W[d][Index]
+		end
+
+		Logits[ID] = Sum
+	end
+
+	return Logits
+end
+
+------------------------------------------------------------
+-- SAMPLE
+------------------------------------------------------------
+
+local function Sample(Logits)
+	local Temperature = Config.Temperature
+
+	if Temperature <= 0 then
+		Temperature = 0.01
+	end
+
+	local MaxValue = -math.huge
+
+	for ID = 0, Params.VocabSize - 1 do
+		if Logits[ID] > MaxValue then
+			MaxValue = Logits[ID]
+		end
+	end
+
+	local Probabilities = table.create(Params.VocabSize)
+	local Sum = 0
+
+	for ID = 0, Params.VocabSize - 1 do
+		local Value = math.exp(
+			(Logits[ID] - MaxValue) / Temperature
+		)
+
+		Probabilities[ID] = Value
+		Sum += Value
+	end
+
+	if Sum <= 0 then
+		return 0
+	end
+
+	local RandomValue = RNG:NextNumber() * Sum
+	local Current = 0
+
+	for ID = 0, Params.VocabSize - 1 do
+		Current += Probabilities[ID]
+
+		if RandomValue <= Current then
+			return ID
+		end
+	end
+
+	return 0
+end
+
+------------------------------------------------------------
+-- GENERATION
+------------------------------------------------------------
+
+function API.Generate(Text, MaxTokens, RequestID)
+	if typeof(Text) ~= "string" then
+		error("GenerateText requires a string")
+	end
+
+	MaxTokens = MaxTokens or Config.Model.ContextSize
+
+	--------------------------------------------------------
+	-- PROMPT
+	--------------------------------------------------------
+
+	local PromptIDs = Tokenizer.EncodeIDs(Text)
+
+	local BOS = Params.Vocab["<BOS>"]
+	local EOS = Params.Vocab["<EOS>"]
+
+	local IDs = {}
+	local GeneratedIDs = {}
+
+	if BOS ~= nil then
+		table.insert(IDs, BOS)
+	end
+
+	for _, ID in ipairs(PromptIDs) do
+		table.insert(IDs, ID)
+	end
+
+	if #IDs == 0 and BOS ~= nil then
+		table.insert(IDs, BOS)
+	end
+
+	--------------------------------------------------------
+	-- OUTPUT HEAD
+	--------------------------------------------------------
+
+	EnsureOutputHead()
+
+	--------------------------------------------------------
+	-- GENERATION
+	--------------------------------------------------------
+
+	for Step = 1, MaxTokens do
+		if #IDs >= Config.Model.ContextSize then
+			break
+		end
+
+		if API.Cancelled[RequestID] then
+			return nil
+		end
+
+		----------------------------------------------------
+		-- EMBEDDINGS
+		----------------------------------------------------
+
+		local Hidden = Tokenizer.Encode(IDs)
+
+		----------------------------------------------------
+		-- TRANSFORMER
+		----------------------------------------------------
+
+		for LayerIndex = 1, Config.Model.Layers do
+			Hidden = TransformerBlock.ForwardInference(
+				Hidden,
+				LayerIndex
+			)
+		end
+
+		----------------------------------------------------
+		-- YIELD
+		----------------------------------------------------
+
+		task.wait()
+
+		if API.Cancelled[RequestID] then
+			return nil
+		end
+
+		----------------------------------------------------
+		-- LAST VECTOR
+		----------------------------------------------------
+
+		local LastVector = Hidden[#Hidden]
+
+		----------------------------------------------------
+		-- LOGITS
+		----------------------------------------------------
+
+		local Logits = GetLogits(LastVector)
+
+		----------------------------------------------------
+		-- SAMPLE
+		----------------------------------------------------
+
+		local NextID = Sample(Logits)
+
+		----------------------------------------------------
+		-- ADD TOKEN
+		----------------------------------------------------
+
+		table.insert(IDs, NextID)
+		table.insert(GeneratedIDs, NextID)
+
+		----------------------------------------------------
+		-- EOS
+		----------------------------------------------------
+
+		if NextID == EOS then
+			break
+		end
+
+		----------------------------------------------------
+		-- REPETITION STOP
+		----------------------------------------------------
+
+		if #IDs >= 5 then
+			local Last = IDs[#IDs]
+			local Previous = IDs[#IDs - 1]
+			local Before = IDs[#IDs - 2]
+
+			if Last == Previous and Previous == Before then
+				warn(
+					"[ASTRA] Generation stopped: repetition detected"
+				)
+
+				break
+			end
+		end
+	end
+
+	--------------------------------------------------------
+	-- DECODE
+	--------------------------------------------------------
+
+	return Tokenizer.Decode(GeneratedIDs)
+end
+
+------------------------------------------------------------
+-- REASONING - THINKING
+------------------------------------------------------------
+
+local EffortTokens = Config.Reasoning.EffortTokens
+
+local LEVELS = {"LITTLE", "NORMAL", "HIGH", "EXTRA HIGH", "MAX", "ULTRA"}
+
+function API.ExportAnswer(Raw, Prompt)
+	if not Raw then return nil end
+
+	if Raw:sub(1, #Prompt) == Prompt then
+		Raw = Raw:sub(#Prompt + 1)
+	end
+
+	Raw = Raw:match("<answer>(.*)") or Raw
+	Raw = Raw:match("^(.-)<%w+>") or Raw
+
+	return Raw:match("^%s*(.-)%s*$")
+end
+
+
+function API.GenerateText(Text, MaxTokens, RequestID, Data, plr)
+	API.Cancelled[RequestID] = false
+	Data = Data or {}
+
+	local Think = Data.think == true
+
+	local Effort = math.clamp(
+		tonumber(Data.effort or Config.Reasoning.DefaultEffort) or 2,
+		1,
+		6
+	)
+
+	local Result = {
+		Answer = nil,
+		Thinking = nil,
+		Plan = nil,
+		Confidence = nil,
+	}
+
+	local NeedsPlan = Think and Effort >= 3
+	local NeedsConfidence = Think and Effort >= 5
+
+	-- BEZ MYŚLENIA
+	if not Think then
+		local Prompt = "<user> " .. Text .. "\n<answer>"
+		local Raw = API.Generate(Prompt, MaxTokens, RequestID)
+
+		if API.Cancelled[RequestID] or not Raw then
+			return nil
+		end
+
+		Result.Answer = API.ExportAnswer(Raw, Prompt)
+
+		return Result.Answer, nil, nil, nil
+	end
+
+	-- ETAP 1: PLANNING
+	if NeedsPlan then
+		
+		ThinkingStatus:FireClient(plr, "Planning")
+		
+		local PlanPrompt = "<user> " .. Text .. "\n<plan>"
+		local PlanMaxTokens = math.max(
+			8,
+			math.floor(EffortTokens[Effort] * 0.5)
+		)
+
+		local RawPlan = API.Generate(
+			PlanPrompt,
+			PlanMaxTokens,
+			RequestID
+		)
+
+		if API.Cancelled[RequestID] or not RawPlan then
+			return nil
+		end
+
+		if RawPlan:sub(1, #PlanPrompt) == PlanPrompt then
+			RawPlan = RawPlan:sub(#PlanPrompt + 1)
+		end
+
+		RawPlan = RawPlan:gsub("^%s*<plan>", "")
+		RawPlan = RawPlan:match("^(.-)<%w+>") or RawPlan
+
+		Result.Plan = RawPlan:match("^%s*(.-)%s*$")
+
+		task.wait(1)
+		if API.Cancelled[RequestID] then return nil end
+	end
+
+	-- ETAP 2: THINKING
+	local ThinkPrompt = "<user> " .. Text
+	ThinkingStatus:FireClient(plr, "Thinking")
+
+	if Result.Plan then
+		ThinkPrompt = ThinkPrompt .. "\n<plan> " .. Result.Plan
+	end
+
+	ThinkPrompt = ThinkPrompt .. "\n<think>"
+
+	local RawThink = API.Generate(
+		ThinkPrompt,
+		EffortTokens[Effort],
+		RequestID
+	)
+
+	if API.Cancelled[RequestID] or not RawThink then
+		return nil
+	end
+
+	if RawThink:sub(1, #ThinkPrompt) == ThinkPrompt then
+		RawThink = RawThink:sub(#ThinkPrompt + 1)
+	end
+
+	RawThink = RawThink:gsub("^%s*<think>", "")
+	RawThink = RawThink:match("^(.-)<%w+>") or RawThink
+
+	Result.Thinking = RawThink:match("^%s*(.-)%s*$")
+
+	task.wait(1)
+	if API.Cancelled[RequestID] then return nil end
+
+	-- ETAP 3: CONFIDENCE ESTIMATION
+	if NeedsConfidence then
+		ThinkingStatus:FireClient(plr, "Confidence Estimation")
+		local ConfidencePrompt =
+			"<user> " .. Text ..
+			"\n<plan> " .. Result.Plan ..
+			"\n<think> " .. Result.Thinking ..
+			"\n<confidence>"
+
+		local RawConfidence = API.Generate(
+			ConfidencePrompt,
+			8,
+			RequestID
+		)
+
+		if API.Cancelled[RequestID] or not RawConfidence then
+			return nil
+		end
+
+		if RawConfidence:sub(1, #ConfidencePrompt) == ConfidencePrompt then
+			RawConfidence = RawConfidence:sub(#ConfidencePrompt + 1)
+		end
+
+		RawConfidence = RawConfidence:gsub("^%s*<confidence>", "")
+		RawConfidence = RawConfidence:match("^(.-)<%w+>") or RawConfidence
+
+		Result.Confidence = RawConfidence:match("^%s*(.-)%s*$")
+
+		task.wait(1)
+		if API.Cancelled[RequestID] then return nil end
+	end
+
+	-- ETAP 4: ANSWER GENERATION
+	local AnswerPrompt = "<user> " .. Text
+	
+	ThinkingStatus:FireClient(plr, "Answering")
+
+	if Result.Plan then
+		AnswerPrompt = AnswerPrompt .. "\n<plan> " .. Result.Plan
+	end
+
+	AnswerPrompt = AnswerPrompt .. "\n<think> " .. Result.Thinking
+
+	if Result.Confidence then
+		AnswerPrompt = AnswerPrompt ..
+			"\n<confidence> " .. Result.Confidence
+	end
+
+	AnswerPrompt = AnswerPrompt .. "\n<answer>"
+
+	local RawAnswer = API.Generate(
+		AnswerPrompt,
+		MaxTokens,
+		RequestID
+	)
+
+	if API.Cancelled[RequestID] or not RawAnswer then
+		return nil
+	end
+
+	Result.Answer = API.ExportAnswer(RawAnswer, AnswerPrompt)
+	ThinkingStatus:FireClient(plr, "Stop")
+
+	return Result.Answer,
+		Result.Thinking,
+		Result.Plan,
+		Result.Confidence
+end
+
+------------------------------------------------------------
+-- STOP GENERATION
+------------------------------------------------------------
+
+function API.StopGeneration(RequestID)
+	API.Cancelled[RequestID] = true
+end
+
+return API
