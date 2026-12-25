@@ -1,0 +1,77 @@
+local Config = {
+	Dimension = 64,
+	Temperature = 0.8,
+
+	Model = {
+		Layers = 4,
+		Heads = 4,
+		ContextSize = 128,
+		FFNSize = 128,
+	},
+
+	Tokenizer = {
+		Mode = "Word",
+	},
+
+	Reasoning = {
+		DefaultEffort = 2,
+		EffortTokens = {
+			[1] = 16,
+			[2] = 32,
+			[3] = 48,
+			[4] = 64,
+			[5] = 80,
+			[6] = 96,
+		},
+	},
+
+	Training = {
+		Mode = "MultiStage",
+		ShuffleData = true,
+		Epochs = 55,
+		LearningRate = 0.002,
+		YieldInterval = 0.5,
+
+		EarlyStopping = {
+			Enabled = true,
+			Patience = 8,
+			MinImprovement = 0.001,
+			MinEpochs = 10,
+		},
+	},
+
+	Optimizer = {
+		Beta1 = 0.9,
+		Beta2 = 0.999,
+		Epsilon = 1e-8,
+		WeightDecay = 0.01,
+	},
+
+	Stages = {
+		{
+			Name = "Language",
+			Enabled = true,
+			Epochs = 40,
+			ReplayRatio = 0,
+		},
+		{
+			Name = "Assistant",
+			Enabled = true,
+			Epochs = 50,
+			ReplayRatio = 0.2,
+		},
+	},
+
+	PositionalEncoding = {
+		Enabled = true,
+		Added = 0,
+		Multi = 1,
+	},
+
+	Dropout = {
+		Enabled = false,
+		Rate = 0.02,
+	},
+}
+
+return Config
