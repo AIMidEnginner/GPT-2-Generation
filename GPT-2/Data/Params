@@ -1,0 +1,795 @@
+local Params = {}
+
+local HttpService = game:GetService("HttpService")
+
+local Initialized = false
+local CurrentConfig = nil
+
+local STORAGE_FOLDER_NAME = "StoredWeights"
+local MANIFEST_NAME = "Manifest"
+local CHUNK_PREFIX = "Chunk_"
+local MAX_CHUNK_SIZE = 12000
+local SAVE_VERSION = 1
+
+----------------------------------------------------------------
+-- BASIC HELPERS
+----------------------------------------------------------------
+
+local function Vector(Size, Value)
+	local T = table.create(Size)
+
+	for i = 1, Size do
+		T[i] = Value or 0
+	end
+
+	return T
+end
+
+local function Matrix(Rows, Cols, Scale, RNG)
+	local T = table.create(Rows)
+
+	for i = 1, Rows do
+		T[i] = table.create(Cols)
+
+		for j = 1, Cols do
+			T[i][j] = RNG:NextNumber(-Scale, Scale)
+		end
+	end
+
+	return T
+end
+
+local function ZeroMatrix(Rows, Cols)
+	local T = table.create(Rows)
+
+	for i = 1, Rows do
+		T[i] = table.create(Cols)
+
+		for j = 1, Cols do
+			T[i][j] = 0
+		end
+	end
+
+	return T
+end
+
+local function Xavier(InSize, OutSize)
+	return math.sqrt(6 / (InSize + OutSize))
+end
+
+local function CopyVector(Source)
+	local Result = table.create(#Source)
+
+	for i = 1, #Source do
+		Result[i] = Source[i]
+	end
+
+	return Result
+end
+
+local function CopyMatrix(Source)
+	local Result = table.create(#Source)
+
+	for i = 1, #Source do
+		Result[i] = CopyVector(Source[i])
+	end
+
+	return Result
+end
+
+local function ZeroLike(Value)
+	if type(Value) == "number" then
+		return 0
+	end
+
+	if type(Value) == "table" then
+		local Result = {}
+
+		for Key, Child in pairs(Value) do
+			Result[Key] = ZeroLike(Child)
+		end
+
+		return Result
+	end
+
+	return 0
+end
+
+local function GetModelConfig(Config)
+	local Model = Config.Model
+	local Dimension = Config.Dimension
+
+	return {
+		Dimension = Dimension,
+		Layers = Model.Layers,
+		Heads = Model.Heads,
+		FFNSize = Model.FFNSize or Dimension * 4,
+	}
+end
+
+----------------------------------------------------------------
+-- STORED WEIGHTS FOLDER
+----------------------------------------------------------------
+
+local function GetStorageFolder(CreateIfMissing)
+	local Folder = script:FindFirstChild(STORAGE_FOLDER_NAME)
+
+	if Folder then
+		if not Folder:IsA("Folder") then
+			error(STORAGE_FOLDER_NAME .. " must be a Folder under the Params ModuleScript")
+		end
+
+		return Folder
+	end
+
+	if not CreateIfMissing then
+		return nil
+	end
+
+	Folder = Instance.new("Folder")
+	Folder.Name = STORAGE_FOLDER_NAME
+	Folder.Parent = script
+
+	return Folder
+end
+
+local function ClearStorageFolder(Folder)
+	for _, Child in ipairs(Folder:GetChildren()) do
+		Child:Destroy()
+	end
+end
+
+local function GetChunkName(Index)
+	return string.format("%s%05d", CHUNK_PREFIX, Index)
+end
+
+-- Keeps UTF-8 characters intact at chunk boundaries.
+local function GetSafeChunkEnd(Text, StartIndex)
+	local EndIndex = math.min(
+		StartIndex + MAX_CHUNK_SIZE - 1,
+		#Text
+	)
+
+	while EndIndex < #Text do
+		local NextByte = string.byte(Text, EndIndex + 1)
+
+		if NextByte and NextByte >= 128 and NextByte <= 191 then
+			EndIndex -= 1
+		else
+			break
+		end
+	end
+
+	if EndIndex < StartIndex then
+		EndIndex = math.min(
+			StartIndex + MAX_CHUNK_SIZE - 1,
+			#Text
+		)
+	end
+
+	return EndIndex
+end
+
+----------------------------------------------------------------
+-- SERIALIZATION
+----------------------------------------------------------------
+
+local function BuildSaveData()
+	if not Initialized then
+		error("Params must be initialized before SaveWeights")
+	end
+
+	local IDToToken = table.create(Params.VocabSize)
+	local Embedding = table.create(Params.VocabSize)
+
+	for ID = 0, Params.VocabSize - 1 do
+		local Token = Params.IDToToken[ID]
+		local TokenEmbedding = Params.Embedding[ID]
+
+		if Token == nil then
+			error("Missing IDToToken entry for token ID " .. tostring(ID))
+		end
+
+		if TokenEmbedding == nil then
+			error("Missing embedding for token ID " .. tostring(ID))
+		end
+
+		IDToToken[ID + 1] = Token
+		Embedding[ID + 1] = CopyVector(TokenEmbedding)
+	end
+
+	local Layers = table.create(#Params.Layers)
+
+	for LayerIndex, Layer in ipairs(Params.Layers) do
+		Layers[LayerIndex] = {
+			Wq = CopyMatrix(Layer.Wq),
+			Wk = CopyMatrix(Layer.Wk),
+			Wv = CopyMatrix(Layer.Wv),
+			Wo = CopyMatrix(Layer.Wo),
+
+			Bq = CopyVector(Layer.Bq),
+			Bk = CopyVector(Layer.Bk),
+			Bv = CopyVector(Layer.Bv),
+			Bo = CopyVector(Layer.Bo),
+
+			LN1_Gamma = CopyVector(Layer.LN1_Gamma),
+			LN1_Beta = CopyVector(Layer.LN1_Beta),
+
+			W1 = CopyMatrix(Layer.W1),
+			B1 = CopyVector(Layer.B1),
+
+			W2 = CopyMatrix(Layer.W2),
+			B2 = CopyVector(Layer.B2),
+
+			LN2_Gamma = CopyVector(Layer.LN2_Gamma),
+			LN2_Beta = CopyVector(Layer.LN2_Beta),
+		}
+	end
+
+	local Merges = table.create(#Params.Merges)
+
+	for i, Merge in ipairs(Params.Merges) do
+		if type(Merge) == "table" then
+			Merges[i] = {
+				Merge[1],
+				Merge[2],
+			}
+		else
+			Merges[i] = Merge
+		end
+	end
+
+	local ModelInfo = GetModelConfig(CurrentConfig)
+
+	return {
+		Version = SAVE_VERSION,
+		Config = ModelInfo,
+
+		VocabSize = Params.VocabSize,
+		Vocab = Params.Vocab,
+		IDToToken = IDToToken,
+		Merges = Merges,
+
+		Embedding = Embedding,
+		Layers = Layers,
+
+		Output = {
+			W = CopyMatrix(Params.Output.W),
+			B = CopyVector(Params.Output.B),
+		},
+	}
+end
+
+----------------------------------------------------------------
+-- RUNTIME GRADIENTS / CACHE
+----------------------------------------------------------------
+
+local GradientFields = {
+	{ "Wq", "dWq" },
+	{ "Wk", "dWk" },
+	{ "Wv", "dWv" },
+	{ "Wo", "dWo" },
+
+	{ "Bq", "dBq" },
+	{ "Bk", "dBk" },
+	{ "Bv", "dBv" },
+	{ "Bo", "dBo" },
+
+	{ "LN1_Gamma", "dLN1_Gamma" },
+	{ "LN1_Beta", "dLN1_Beta" },
+
+	{ "W1", "dW1" },
+	{ "B1", "dB1" },
+
+	{ "W2", "dW2" },
+	{ "B2", "dB2" },
+
+	{ "LN2_Gamma", "dLN2_Gamma" },
+	{ "LN2_Beta", "dLN2_Beta" },
+}
+
+local function RebuildRuntimeState()
+	Params.Gradients = {}
+	Params.Cache = {}
+
+	for LayerIndex, Layer in ipairs(Params.Layers) do
+		local Gradients = {}
+
+		for _, Field in ipairs(GradientFields) do
+			local ParameterName = Field[1]
+			local GradientName = Field[2]
+
+			Gradients[GradientName] = ZeroLike(Layer[ParameterName])
+		end
+
+		Params.Gradients[LayerIndex] = Gradients
+		Params.Cache[LayerIndex] = {}
+	end
+
+	Params.Gradients.Embedding = {}
+
+	Params.Output.dW = ZeroLike(Params.Output.W)
+	Params.Output.dB = ZeroLike(Params.Output.B)
+end
+
+----------------------------------------------------------------
+-- SAVE WEIGHTS
+----------------------------------------------------------------
+
+function Params.SaveWeights()
+	local SaveData = BuildSaveData()
+	local Encoded
+
+	local EncodeSuccess, EncodeError = pcall(function()
+		Encoded = HttpService:JSONEncode(SaveData)
+	end)
+
+	if not EncodeSuccess then
+		error("[Params] JSON encoding failed: " .. tostring(EncodeError))
+	end
+
+	local Folder = GetStorageFolder(true)
+	ClearStorageFolder(Folder)
+
+	local ChunkCount = 0
+	local StartIndex = 1
+
+	while StartIndex <= #Encoded do
+		local EndIndex = GetSafeChunkEnd(Encoded, StartIndex)
+		local ChunkText = string.sub(Encoded, StartIndex, EndIndex)
+
+		local Chunk = Instance.new("StringValue")
+		Chunk.Name = GetChunkName(ChunkCount + 1)
+		Chunk.Value = ChunkText
+		Chunk.Parent = Folder
+
+		ChunkCount += 1
+		StartIndex = EndIndex + 1
+	end
+
+	local ManifestData = {
+		Version = SAVE_VERSION,
+		ChunkCount = ChunkCount,
+		CharacterCount = #Encoded,
+		Dimension = SaveData.Config.Dimension,
+		LayerCount = SaveData.Config.Layers,
+		VocabSize = SaveData.VocabSize,
+	}
+
+	local Manifest = Instance.new("StringValue")
+	Manifest.Name = MANIFEST_NAME
+	Manifest.Value = HttpService:JSONEncode(ManifestData)
+	Manifest.Parent = Folder
+
+	print(string.format(
+		"[Params] Weights saved | Chunks: %d | Characters: %d | Vocabulary: %d",
+		ChunkCount,
+		#Encoded,
+		SaveData.VocabSize
+		))
+
+	return ChunkCount
+end
+
+----------------------------------------------------------------
+-- LOAD WEIGHTS
+----------------------------------------------------------------
+
+local function ValidateSaveData(Data, Config)
+	if type(Data) ~= "table" then
+		return false, "Decoded save data is not a table"
+	end
+
+	if Data.Version ~= SAVE_VERSION then
+		return false, "Unsupported save version: " .. tostring(Data.Version)
+	end
+
+	if type(Data.Config) ~= "table" then
+		return false, "Save data is missing model configuration"
+	end
+
+	if type(Data.Vocab) ~= "table"
+		or type(Data.IDToToken) ~= "table"
+		or type(Data.Embedding) ~= "table"
+		or type(Data.Layers) ~= "table"
+		or type(Data.Output) ~= "table"
+	then
+		return false, "Save data is missing required model tables"
+	end
+
+	if type(Data.VocabSize) ~= "number" or Data.VocabSize < 1 then
+		return false, "Invalid vocabulary size"
+	end
+
+	if #Data.IDToToken ~= Data.VocabSize
+		or #Data.Embedding ~= Data.VocabSize
+	then
+		return false, "Vocabulary and embedding sizes do not match"
+	end
+
+	if Config then
+		local Expected = GetModelConfig(Config)
+		local Saved = Data.Config
+
+		for Key, ExpectedValue in pairs(Expected) do
+			if Saved[Key] ~= ExpectedValue then
+				return false, string.format(
+					"Model configuration mismatch for %s (saved: %s, current: %s)",
+					Key,
+					tostring(Saved[Key]),
+					tostring(ExpectedValue)
+				)
+			end
+		end
+	end
+
+	if #Data.Layers ~= Data.Config.Layers then
+		return false, "Saved layer count does not match metadata"
+	end
+
+	if #Data.Output.W ~= Data.Config.Dimension then
+		return false, "Output head dimension does not match model dimension"
+	end
+
+	return true
+end
+
+function Params.LoadWeights(Config)
+	if not Initialized then
+		return false, "Call Params.Initialize(Config, false) before LoadWeights"
+	end
+
+	local Folder = GetStorageFolder(false)
+
+	if not Folder then
+		return false, "No StoredWeights folder found"
+	end
+
+	local Manifest = Folder:FindFirstChild(MANIFEST_NAME)
+
+	if not Manifest or not Manifest:IsA("StringValue") then
+		return false, "No valid Manifest StringValue found"
+	end
+
+	local ManifestData
+	local ManifestSuccess, ManifestError = pcall(function()
+		ManifestData = HttpService:JSONDecode(Manifest.Value)
+	end)
+
+	if not ManifestSuccess then
+		return false, "Manifest JSON is invalid: " .. tostring(ManifestError)
+	end
+
+	if type(ManifestData) ~= "table"
+		or ManifestData.Version ~= SAVE_VERSION
+		or type(ManifestData.ChunkCount) ~= "number"
+		or ManifestData.ChunkCount < 1
+	then
+		return false, "Manifest is invalid or uses an unsupported version"
+	end
+
+	local Chunks = table.create(ManifestData.ChunkCount)
+
+	for Index = 1, ManifestData.ChunkCount do
+		local Chunk = Folder:FindFirstChild(GetChunkName(Index))
+
+		if not Chunk or not Chunk:IsA("StringValue") then
+			return false, "Missing StringValue: " .. GetChunkName(Index)
+		end
+
+		Chunks[Index] = Chunk.Value
+	end
+
+	local Encoded = table.concat(Chunks)
+
+	if ManifestData.CharacterCount
+		and #Encoded ~= ManifestData.CharacterCount
+	then
+		return false, string.format(
+			"Saved data length mismatch (expected %d, received %d)",
+			ManifestData.CharacterCount,
+			#Encoded
+		)
+	end
+
+	local SaveData
+	local DecodeSuccess, DecodeError = pcall(function()
+		SaveData = HttpService:JSONDecode(Encoded)
+	end)
+
+	if not DecodeSuccess then
+		return false, "Weights JSON is invalid: " .. tostring(DecodeError)
+	end
+
+	local Valid, ValidationError = ValidateSaveData(
+		SaveData,
+		Config or CurrentConfig
+	)
+
+	if not Valid then
+		return false, ValidationError
+	end
+
+	-- Restore tokenizer data.
+	Params.Vocab = SaveData.Vocab
+	Params.IDToToken = {}
+	Params.VocabSize = SaveData.VocabSize
+	Params.Merges = SaveData.Merges or {}
+
+	for ID = 0, Params.VocabSize - 1 do
+		Params.IDToToken[ID] = SaveData.IDToToken[ID + 1]
+	end
+
+	-- Restore embeddings with the original zero-based token IDs.
+	Params.Embedding = {}
+
+	for ID = 0, Params.VocabSize - 1 do
+		Params.Embedding[ID] = SaveData.Embedding[ID + 1]
+	end
+
+	-- Restore Transformer layers and output head.
+	Params.Layers = SaveData.Layers
+	Params.Output = {
+		W = SaveData.Output.W,
+		B = SaveData.Output.B,
+	}
+
+	-- Gradients and forward caches are temporary runtime data.
+	RebuildRuntimeState()
+	
+	
+
+	print(string.format(
+		"[Params] Weights loaded | Layers: %d | Vocabulary: %d | Dimension: %d",
+		#Params.Layers,
+		Params.VocabSize,
+		SaveData.Config.Dimension
+		))
+
+	Params.CountParameters()
+
+	return true
+end
+
+----------------------------------------------------------------
+-- PARAMETER COUNT
+----------------------------------------------------------------
+
+function Params.CountParameters()
+	local Total = 0
+
+	local function Count(Value)
+		if type(Value) == "number" then
+			return 1
+		end
+
+		if type(Value) == "table" then
+			local Counted = 0
+
+			for _, Child in pairs(Value) do
+				Counted += Count(Child)
+			end
+
+			return Counted
+		end
+
+		return 0
+	end
+
+	-- EMBEDDINGS
+	local EmbeddingCount = Count(Params.Embedding)
+
+	-- TRANSFORMER
+	local LayerCount = 0
+
+	for _, Layer in ipairs(Params.Layers) do
+		LayerCount += Count(Layer)
+	end
+
+	-- OUTPUT HEAD
+	local OutputCount = Count(Params.Output.W)
+		+ Count(Params.Output.B)
+
+	Total = EmbeddingCount + LayerCount + OutputCount
+
+	warn("================================")
+	warn("[MODEL] PARAMETER COUNT")
+	warn("================================")
+	warn("Embeddings: " .. EmbeddingCount)
+	warn("Transformer Layers: " .. LayerCount)
+	warn("Output Head: " .. OutputCount)
+	warn("--------------------------------")
+	warn("TOTAL PARAMETERS: " .. Total)
+	warn("================================")
+
+	return Total
+end
+
+----------------------------------------------------------------
+-- INITIALIZE
+----------------------------------------------------------------
+
+function Params.Initialize(Config, AutoLoadSavedWeights)
+	if Initialized then
+		if AutoLoadSavedWeights ~= false then
+			local Folder = GetStorageFolder(false)
+			if Folder and Folder:FindFirstChild(MANIFEST_NAME) then
+				return Params.LoadWeights(Config)
+			end
+		end
+
+		return true
+	end
+
+	CurrentConfig = Config
+
+	local RNG = Random.new(1234)
+
+	local D = Config.Dimension
+	local Layers = Config.Model.Layers
+	local Heads = Config.Model.Heads
+	local Hidden = Config.Model.FFNSize or D * 4
+
+	if D % Heads ~= 0 then
+		error("Dimension must be divisible by Heads")
+	end
+
+	----------------------------------------------------------------
+	-- TOKENIZER DEFAULTS
+	----------------------------------------------------------------
+
+	Params.Vocab = {
+		["<PAD>"] = 0,
+		["<UNK>"] = 1,
+		["<BOS>"] = 2,
+		["<EOS>"] = 3,
+		["<SEP>"] = 4,
+	}
+
+	Params.IDToToken = {
+		[0] = "<PAD>",
+		[1] = "<UNK>",
+		[2] = "<BOS>",
+		[3] = "<EOS>",
+		[4] = "<SEP>",
+	}
+
+	Params.VocabSize = 5
+	Params.Merges = {}
+
+	----------------------------------------------------------------
+	-- EMBEDDINGS
+	----------------------------------------------------------------
+
+	Params.Embedding = {}
+
+	for ID = 0, 4 do
+		Params.Embedding[ID] = Vector(D)
+
+		if ID ~= 0 then
+			for i = 1, D do
+				Params.Embedding[ID][i] = RNG:NextNumber(-0.1, 0.1)
+			end
+		end
+	end
+
+	----------------------------------------------------------------
+	-- TRANSFORMER LAYERS
+	----------------------------------------------------------------
+
+	Params.Layers = {}
+	Params.Gradients = {}
+	Params.Cache = {}
+
+	for LayerIndex = 1, Layers do
+		local QKVOScale = Xavier(D, D)
+		local FF1Scale = Xavier(D, Hidden)
+		local FF2Scale = Xavier(Hidden, D)
+
+		Params.Layers[LayerIndex] = {
+			Wq = Matrix(D, D, QKVOScale, RNG),
+			Wk = Matrix(D, D, QKVOScale, RNG),
+			Wv = Matrix(D, D, QKVOScale, RNG),
+			Wo = Matrix(D, D, QKVOScale, RNG),
+
+			Bq = Vector(D),
+			Bk = Vector(D),
+			Bv = Vector(D),
+			Bo = Vector(D),
+
+			LN1_Gamma = Vector(D, 1),
+			LN1_Beta = Vector(D),
+
+			W1 = Matrix(Hidden, D, FF1Scale, RNG),
+			B1 = Vector(Hidden),
+
+			W2 = Matrix(D, Hidden, FF2Scale, RNG),
+			B2 = Vector(D),
+
+			LN2_Gamma = Vector(D, 1),
+			LN2_Beta = Vector(D),
+		}
+
+		Params.Gradients[LayerIndex] = {
+			dWq = ZeroMatrix(D, D),
+			dWk = ZeroMatrix(D, D),
+			dWv = ZeroMatrix(D, D),
+			dWo = ZeroMatrix(D, D),
+
+			dBq = Vector(D),
+			dBk = Vector(D),
+			dBv = Vector(D),
+			dBo = Vector(D),
+
+			dLN1_Gamma = Vector(D),
+			dLN1_Beta = Vector(D),
+
+			dW1 = ZeroMatrix(Hidden, D),
+			dB1 = Vector(Hidden),
+
+			dW2 = ZeroMatrix(D, Hidden),
+			dB2 = Vector(D),
+
+			dLN2_Gamma = Vector(D),
+			dLN2_Beta = Vector(D),
+		}
+
+		Params.Cache[LayerIndex] = {}
+	end
+
+	----------------------------------------------------------------
+	-- OUTPUT HEAD
+	----------------------------------------------------------------
+
+	Params.Output = {
+		W = Matrix(
+			D,
+			Params.VocabSize,
+			Xavier(D, Params.VocabSize),
+			RNG
+		),
+
+		B = Vector(Params.VocabSize),
+
+		dW = ZeroMatrix(
+			D,
+			Params.VocabSize
+		),
+
+		dB = Vector(Params.VocabSize),
+	}
+
+	Initialized = true
+	
+
+	----------------------------------------------------------------
+	-- AUTO-LOAD COPIED STRINGVALUES
+	----------------------------------------------------------------
+	
+	
+
+	if AutoLoadSavedWeights ~= false then
+		local Folder = GetStorageFolder(false)
+
+		if Folder and Folder:FindFirstChild(MANIFEST_NAME) then
+			local Loaded, LoadError = Params.LoadWeights(Config)
+
+			if not Loaded then
+				error("[Params] Could not load StoredWeights: " .. tostring(LoadError))
+			end
+		end
+	end
+
+	return true
+end
+
+----------------------------------------------------------------
+-- BACKWARDS COMPATIBILITY
+-- ModelTrainer currently calls Params.ExportWeights() after training.
+----------------------------------------------------------------
+
+function Params.ExportWeights()
+	return Params.SaveWeights()
+end
+
+return Params
