@@ -13,7 +13,7 @@ Specifications:
 - Multi-step training (language – assistant)
 - KV cache
 - Multi-step thinking
-- Effort
+- Effort (Low, Medium, High, Extra High, Max, ULTRA)
 - Multi-head attention
 - Over 200K parameters
 - 64 -> 256 -> 64 FFN (feed-forward network)
