@@ -27,7 +27,7 @@ The actual configuration may differ slightly due to ongoing architectural testin
 
 The model accepts user input in the following format:
 
-<USER> Hi! <ANSWER> Hello there! How can I help you today?
+`` <USER> Hi! <ANSWER> Hello there! How can I help you today? ``
 
 ---
 
